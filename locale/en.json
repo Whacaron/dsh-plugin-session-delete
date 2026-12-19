@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session delete",
+    "description": "Adds Delete session under Archive session in a session's right-click menu and permanently removes its history, projection cache, and workspace records."
+  }
+}
