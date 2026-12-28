@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,11 +8,13 @@ import { after, before, describe, it } from 'node:test';
 import { apply, inject } from '../index.js';
 import { DELETE_ROUTE } from '../engine.js';
 
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
 let root;
 before(async () => { root = await mkdtemp(join(tmpdir(), 'dsh-session-delete-host-')); });
 after(async () => { if (root !== undefined) await rm(root, { recursive: true, force: true }); });
 
-async function setup({ liveAgents = [], include = ['session-a'] } = {}) {
+async function setup({ liveAgents = [], include = ['session-a'], registryApi = false, registryError = null } = {}) {
 	const snapshots = [];
 	for (const id of include) {
 		const directory = join(root, 'sessions', '--proj--', id);
@@ -24,6 +27,7 @@ async function setup({ liveAgents = [], include = ['session-a'] } = {}) {
 	const cacheDeleted = [];
 	const unarchived = [];
 	const unpinned = [];
+	const registryDeleted = [];
 	const ctx = {
 		logger: { info: () => {}, warn: () => {} },
 		effect(fn) { return fn(); },
@@ -36,6 +40,13 @@ async function setup({ liveAgents = [], include = ['session-a'] } = {}) {
 			}],
 			async unarchiveSession(id) { unarchived.push(id); },
 			async unpinSession(id) { unpinned.push(id); },
+			...(registryApi ? {
+				async deleteSession(id) {
+					registryDeleted.push(id);
+					if (registryError !== null) throw registryError;
+					return [id];
+				},
+			} : {}),
 		},
 		get(name) {
 			if (name === 'agents') return { list: () => liveAgents.map((id) => ({ id })) };
@@ -47,7 +58,7 @@ async function setup({ liveAgents = [], include = ['session-a'] } = {}) {
 		},
 	};
 	apply(ctx);
-	return { routes, detached, cacheDeleted, unarchived, unpinned, snapshots };
+	return { routes, detached, cacheDeleted, unarchived, unpinned, snapshots, registryDeleted };
 }
 
 function request(method, body) {
@@ -131,5 +142,53 @@ describe('host plugin', () => {
 		assert.deepEqual(json.details.sessionIds, ['session-a']);
 		assert.deepEqual(h.detached, []);
 		assert.equal(await stat(join(root, 'sessions', '--proj--', 'session-a')).then(() => true), true);
+	});
+
+	it('uses the official workspaceRegistry.deleteSession API on dsh >= 0.4', async () => {
+		const h = await setup({ registryApi: true });
+		const { res, json } = await call(h.routes, DELETE_ROUTE, request('POST', JSON.stringify({ sessionId: 'session-a' })));
+		assert.equal(res.status, 200);
+		assert.equal(json.ok, true);
+		assert.equal(json.mode, 'workspace-registry');
+		assert.deepEqual(json.removedSessionIds, ['session-a']);
+		assert.deepEqual(h.registryDeleted, ['session-a']);
+		// The registry owns persistence and workspace bookkeeping now.
+		assert.deepEqual(h.detached, []);
+		assert.deepEqual(h.unarchived, []);
+		assert.deepEqual(h.unpinned, []);
+		// Projection cache is still swept because dsh 0.4 does not invalidate it on deletion.
+		assert.deepEqual(h.cacheDeleted, ['session-a']);
+		// The host must not remove artifact files out-of-band on the official path.
+		assert.equal(await stat(join(root, 'sessions', '--proj--', 'session-a')).then(() => true), true);
+	});
+
+	it('maps registry ownership/lock errors to 409 busy', async () => {
+		const error = new Error('active owner');
+		error.name = 'WorkspaceSessionReleaseTimeoutError';
+		error.sessionIds = ['session-a'];
+		const h = await setup({ registryApi: true, registryError: error });
+		const { res, json } = await call(h.routes, DELETE_ROUTE, request('POST', JSON.stringify({ sessionId: 'session-a' })));
+		assert.equal(res.status, 409);
+		assert.equal(json.code, 'busy');
+		assert.deepEqual(json.details.sessionIds, ['session-a']);
+		assert.deepEqual(h.cacheDeleted, []);
+	});
+
+	it('maps an unknown registry Session to 404 not-found', async () => {
+		const error = new Error('unknown');
+		error.name = 'WorkspaceUnknownSessionError';
+		const h = await setup({ registryApi: true, registryError: error });
+		const { res, json } = await call(h.routes, DELETE_ROUTE, request('POST', JSON.stringify({ sessionId: 'session-a' })));
+		assert.equal(res.status, 404);
+		assert.equal(json.code, 'not-found');
+	});
+});
+
+describe('package compatibility manifest', () => {
+	it('declares a dsh engine range accepted by both 0.3 and 0.4 runtimes', () => {
+		assert.match(pkg.engines.dsh, /0\.3\.0-rc\.4/);
+		assert.match(pkg.engines.dsh, /0\.5\.0/);
+		assert.equal(pkg.dsh.client.platform, 'web');
+		assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
 	});
 });

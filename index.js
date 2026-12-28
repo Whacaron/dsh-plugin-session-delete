@@ -11,7 +11,7 @@ import { lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
-	DELETE_ROUTE, SessionDeleteError, deleteSession, isSessionDeleteError,
+	DELETE_ROUTE, SessionDeleteError, deleteSession, deleteSessionViaRegistry, isSessionDeleteError,
 } from './engine.js';
 
 /** Host services the plugin cannot work without. */
@@ -96,6 +96,13 @@ async function deleteProjectionCache(ctx, sessionId) {
 function createDeps(ctx) {
 	const registry = ctx.workspaceRegistry;
 	return {
+		// dsh >= 0.4 ships an official permanent-delete API on the registry.
+		// When present it owns live-session stopping, locks, artifact removal
+		// and all Workspace bookkeeping; the legacy out-of-band engine below is
+		// the fallback for dsh 0.3.x.
+		registryDelete: typeof registry.deleteSession === 'function'
+			? (sessionId) => registry.deleteSession(sessionId)
+			: undefined,
 		listSnapshots: () => ctx.sessionPersistence.list(),
 		liveAgentIds: () => (ctx.get('agents')?.list() ?? []).map((agent) => agent.id),
 		liveSessionIds: () => (ctx.get('sessions')?.list() ?? []).map((session) => session.id),
@@ -133,8 +140,11 @@ export function apply(ctx) {
 			}
 			try {
 				const body = await readJson(req);
-				const report = await deleteSession(createDeps(ctx), body.sessionId);
-				ctx.logger.info(`session-delete: removed ${report.removedSessionIds.length} session(s): ${report.removedSessionIds.join(', ')}`);
+				const deps = createDeps(ctx);
+				const report = deps.registryDelete !== undefined
+					? await deleteSessionViaRegistry(deps, body.sessionId)
+					: await deleteSession(deps, body.sessionId);
+				ctx.logger.info(`session-delete: removed ${report.removedSessionIds.length} session(s) via ${report.mode ?? 'out-of-band'}: ${report.removedSessionIds.join(', ')}`);
 				sendJson(res, 200, { ok: true, ...report });
 			} catch (error) {
 				if (isSessionDeleteError(error)) {

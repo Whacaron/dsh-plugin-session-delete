@@ -1,10 +1,18 @@
 /**
- * Session deletion engine for DSH 0.3.x.
+ * Session deletion engine for DSH 0.3.x and 0.4.x.
  *
- * The harness has no deletion API: Session persistence is append-only and its
- * backend resolves each stored Session's artifact for diagnostics/export
- * (`SessionPersistenceSnapshot.location`). This module performs the out-of-band
- * cleanup as one small, testable operation:
+ * On dsh >= 0.4 the Host offers the official
+ * `ctx.workspaceRegistry.deleteSession(id)`: it stops live holders, takes the
+ * persistence write locks, removes the stored artifacts and every Workspace
+ * bookkeeping entry, and announces `workspace/session-deleted`.
+ * {@link deleteSessionViaRegistry} adapts that path to this plugin's stable
+ * report/error contract.
+ *
+ * On dsh 0.3.x the harness has no deletion API: Session persistence is
+ * append-only and its backend resolves each stored Session's artifact for
+ * diagnostics/export (`SessionPersistenceSnapshot.location`).
+ * {@link deleteSession} performs the out-of-band cleanup as one small,
+ * testable operation:
  *
  *   1. plan: the target plus its `origin: 'subagent'` descendants;
  *   2. refuse while any of them is live / writing;
@@ -12,8 +20,9 @@
  *   4. remove their projection-cache records (derived, best effort);
  *   5. remove each Session's artifact directory (subagents first, target last).
  *
- * It takes every side effect as a dependency, so the same code runs under the
- * Host plugin and under plain `node --test` without a harness composition.
+ * Both paths take every side effect as a dependency, so the same code runs
+ * under the Host plugin and under plain `node --test` without a harness
+ * composition.
  */
 
 import { basename, dirname } from 'node:path';
@@ -203,6 +212,96 @@ export async function deleteSession(deps, sessionId) {
 		subagentCount: plan.descendants.length,
 		removed,
 		clearedProjectionCache,
+	};
+}
+
+/**
+ * Translate the typed refusals of `WorkspaceRegistry.deleteSession` (dsh >= 0.4)
+ * into this plugin's stable {@link SessionDeleteError} codes.
+ *
+ * The Host package ships plain Error subclasses whose `name` is stable, so
+ * matching by name also works across module/realms and bundled copies. Errors
+ * this function does not recognize pass through untouched for the route to
+ * answer as an unexpected failure.
+ *
+ * @param {unknown} error - error thrown by the Workspace registry.
+ * @param {string} sessionId - the requested Session id, for fallback context.
+ * @returns {unknown} a SessionDeleteError-shaped refusal, or the original error.
+ */
+export function mapRegistryDeleteError(error, sessionId) {
+	if (isSessionDeleteError(error)) return error;
+	if (error === null || typeof error !== 'object' || typeof error.name !== 'string') return error;
+	const name = error.name;
+	const lockDetails = Array.isArray(error.sessionIds) ? { sessionIds: error.sessionIds } : undefined;
+	if (name === 'WorkspaceUnknownSessionError') {
+		return new SessionDeleteError('not-found', `session "${sessionId}" is not stored`);
+	}
+	if (name === 'WorkspaceSessionDeleteOriginError') {
+		return new SessionDeleteError('subagent', `session "${sessionId}" is a subagent; delete its owner session instead`);
+	}
+	if (name === 'WorkspaceSessionDeleteUnsupportedError') {
+		return new SessionDeleteError('unsupported-storage', `session "${sessionId}" cannot be deleted by the session persistence backend`);
+	}
+	if (name === 'WorkspaceSessionReleaseTimeoutError' || name === 'SessionAlreadyOwnedError') {
+		return new SessionDeleteError(
+			'busy',
+			'one or more target sessions could not be released for deletion',
+			lockDetails ?? { sessionIds: [sessionId] },
+		);
+	}
+	if (name === 'WorkspaceSessionDeleteFailedError') {
+		return new SessionDeleteError(
+			'failed',
+			error instanceof Error ? error.message : 'workspace registry deletion failed',
+			Array.isArray(error.remainingSessionIds) ? { remainingSessionIds: error.remainingSessionIds } : undefined,
+		);
+	}
+	return error;
+}
+
+/**
+ * Delete through the official dsh >= 0.4 `workspaceRegistry.deleteSession`.
+ *
+ * The registry owns stopping live holders, persistence write locks, artifact
+ * removal and all Workspace bookkeeping; this adapter only validates the id,
+ * maps refusals and best-effort removes the derived projection-cache records
+ * of every removed member (the cache does not listen to
+ * `workspace/session-deleted`).
+ *
+ * @param {object} deps
+ * @param {(sessionId: string) => Promise<readonly string[]>} deps.registryDelete - bound `workspaceRegistry.deleteSession`.
+ * @param {(sessionId: string) => Promise<boolean>} deps.deleteProjectionCache - derived-cache cleanup seam.
+ * @param {string} sessionId - the requested Session id.
+ * @returns {Promise<object>} the same report shape as {@link deleteSession}, plus `mode`.
+ */
+export async function deleteSessionViaRegistry(deps, sessionId) {
+	assertSessionId(sessionId);
+	let removedIds;
+	try {
+		removedIds = await deps.registryDelete(sessionId);
+	} catch (error) {
+		throw mapRegistryDeleteError(error, sessionId);
+	}
+	const ids = Array.isArray(removedIds) && removedIds.length > 0
+		? [...new Set(removedIds.map((id) => String(id)))]
+		: [sessionId];
+
+	const clearedProjectionCache = [];
+	for (const id of ids) {
+		try {
+			if (await deps.deleteProjectionCache(id)) clearedProjectionCache.push(id);
+		} catch {
+			// The projection cache is a fold shortcut, never an authority, matching the legacy engine.
+		}
+	}
+
+	return {
+		sessionId,
+		removedSessionIds: ids,
+		subagentCount: Math.max(0, ids.length - 1),
+		removed: ids,
+		clearedProjectionCache,
+		mode: 'workspace-registry',
 	};
 }
 

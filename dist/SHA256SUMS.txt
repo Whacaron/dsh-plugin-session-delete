@@ -1,1 +1,1 @@
-fb223eba3176a44815c68b9d34a6f959945c719032a7314b6cebb5639439a68d  dsh-plugin-session-delete-0.2.0.tgz
+3edaeb4b286497adf15111a42c37c92df2a2be1a7c8e69553b1824d54c08a8e5  dsh-plugin-session-delete-0.3.0.tgz

@@ -5,7 +5,8 @@ import { basename, dirname, join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 
 import {
-	artifactDirectoryOf, assertSessionId, deleteSession, isSessionDeleteError,
+	artifactDirectoryOf, assertSessionId, deleteSession, deleteSessionViaRegistry,
+	isSessionDeleteError, mapRegistryDeleteError,
 	planSessionDeletion, SessionDeleteError,
 } from '../engine.js';
 
@@ -222,5 +223,85 @@ describe('deleteSession', () => {
 		} finally {
 			root = saved;
 		}
+	});
+});
+
+describe('deleteSessionViaRegistry (dsh >= 0.4 official API)', () => {
+	function registryDeps(registryDelete, cacheDelete) {
+		const cacheCalls = [];
+		return {
+			cacheCalls,
+			registryDelete,
+			async deleteProjectionCache(id) {
+				cacheCalls.push(id);
+				if (cacheDelete !== undefined) return cacheDelete(id);
+				return true;
+			},
+		};
+	}
+
+	it('uses the ids returned by WorkspaceRegistry.deleteSession and sweeps their cache records', async () => {
+		const deps = registryDeps(async (id) => {
+			assert.equal(id, 'session-parent');
+			return ['session-parent', 'session-child'];
+		});
+		const report = await deleteSessionViaRegistry(deps, 'session-parent');
+		assert.equal(report.mode, 'workspace-registry');
+		assert.deepEqual(report.removedSessionIds, ['session-parent', 'session-child']);
+		assert.equal(report.subagentCount, 1);
+		assert.deepEqual(report.clearedProjectionCache, ['session-parent', 'session-child']);
+		assert.deepEqual(deps.cacheCalls, ['session-parent', 'session-child']);
+	});
+
+	it('falls back to the requested id when the registry returns an empty list', async () => {
+		const deps = registryDeps(async () => []);
+		const report = await deleteSessionViaRegistry(deps, 'session-a');
+		assert.deepEqual(report.removedSessionIds, ['session-a']);
+		assert.deepEqual(report.clearedProjectionCache, ['session-a']);
+	});
+
+	it('refuses path-hostile ids before touching the registry', async () => {
+		const deps = registryDeps(async () => { throw new Error('must not be called'); });
+		await assert.rejects(deleteSessionViaRegistry(deps, '../etc'), (error) => error.code === 'invalid-id');
+	});
+
+	it('keeps going when projection-cache cleanup fails', async () => {
+		const deps = registryDeps(async () => ['session-a'], async () => { throw new Error('cache down'); });
+		const report = await deleteSessionViaRegistry(deps, 'session-a');
+		assert.deepEqual(report.removedSessionIds, ['session-a']);
+		assert.deepEqual(report.clearedProjectionCache, []);
+	});
+
+	it('maps every typed registry refusal to a stable plugin code', () => {
+		const cases = [
+			['WorkspaceUnknownSessionError', 'not-found'],
+			['WorkspaceSessionDeleteOriginError', 'subagent'],
+			['WorkspaceSessionDeleteUnsupportedError', 'unsupported-storage'],
+			['WorkspaceSessionReleaseTimeoutError', 'busy'],
+			['SessionAlreadyOwnedError', 'busy'],
+			['WorkspaceSessionDeleteFailedError', 'failed'],
+		];
+		for (const [name, code] of cases) {
+			const mapped = mapRegistryDeleteError(Object.assign(new Error(name), {
+				name,
+				sessionIds: ['session-a'],
+				remainingSessionIds: ['session-a'],
+			}), 'session-a');
+			assert.ok(mapped instanceof SessionDeleteError, `${name} maps to a SessionDeleteError`);
+			assert.equal(mapped.code, code, `${name} -> ${code}`);
+		}
+		const timeout = mapRegistryDeleteError(
+			Object.assign(new Error('timeout'), { name: 'WorkspaceSessionReleaseTimeoutError', sessionIds: ['a', 'b'] }),
+			'a',
+		);
+		assert.deepEqual(timeout.details.sessionIds, ['a', 'b']);
+	});
+
+	it('passes unrecognized errors through untouched', () => {
+		const plain = new Error('boom');
+		assert.equal(mapRegistryDeleteError(plain, 'session-a'), plain);
+		assert.equal(mapRegistryDeleteError(null, 'session-a'), null);
+		const own = new SessionDeleteError('busy', 'already mapped');
+		assert.equal(mapRegistryDeleteError(own, 'session-a'), own);
 	});
 });
