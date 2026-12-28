@@ -79,9 +79,30 @@ node test/client.test.js
 
 ## 安装 / 卸载
 
-### 在其他计算机安装发布包
+### 从 GitHub 安装（推荐）
 
-发布包位于 `dist/dsh-plugin-session-delete-0.3.0.tgz`（同目录 `SHA256SUMS.txt` 可校验）。只需把这个 `.tgz` 复制到目标计算机。
+仓库地址：<https://github.com/Whacaron/dsh-plugin-session-delete>。插件本身零运行时依赖，`dsh plugin` 会把后续参数原样转发给 profile 目录里的 pnpm，因此可直接使用 GitHub 来源：
+
+```bash
+# 安装固定版本（推荐，可复现）
+dsh plugin --profile web add github:Whacaron/dsh-plugin-session-delete#v0.3.0
+
+# 或始终跟随 main 分支最新提交
+dsh plugin --profile web add github:Whacaron/dsh-plugin-session-delete
+```
+
+也可以不经过 git，直接安装 GitHub Release 上的 tgz 包（pnpm 支持 HTTPS tarball 地址）：
+
+```bash
+dsh plugin --profile web add \
+  https://github.com/Whacaron/dsh-plugin-session-delete/releases/download/v0.3.0/dsh-plugin-session-delete-0.3.0.tgz
+```
+
+> 桌面版/其他 profile 把 `--profile web` 换成实际 profile 名（如 `tui`）；若使用默认 profile，按本机 `dsh plugin --help` 的写法省略即可。安装后在 **插件 / Plugins** 页确认 `Session delete` 已启用；若提示 `restart-required` 或右键没有出现菜单，重启一次 DeepSeek Harness。
+
+### 在其他计算机安装本地发布包
+
+发布包位于 `dist/dsh-plugin-session-delete-0.3.0.tgz`，也已作为附件挂在 [GitHub Release v0.3.0](https://github.com/Whacaron/dsh-plugin-session-delete/releases/tag/v0.3.0)（同目录 `SHA256SUMS.txt` 可校验）。只需把这个 `.tgz` 复制到目标计算机。
 
 1. 确认目标计算机的 DeepSeek Harness 满足 `>=0.3.0-rc.4 <0.5.0`（已在 0.3.0-rc.4 与 0.4.0-rc.1 上验证；0.4 会自动启用官方 `workspaceRegistry.deleteSession` 路径）。
 2. 在侧栏 **插件 / Plugins** 页选择添加本地插件，给它 `.tgz` 的绝对路径并启用；或者对 agent 说：
@@ -95,11 +116,15 @@ node test/client.test.js
 
 如果目标版本的插件页只接受**目录**：先把 `.tgz` 解压（Windows 可用 `tar -xzf dsh-plugin-session-delete-0.3.0.tgz`），然后选择解出的 `package` 目录安装。
 
-核对下载的包：
+核对下载的包（v0.3.0 的 SHA256 为 `3edaeb4b286497adf15111a42c37c92df2a2be1a7c8e69553b1824d54c08a8e5`，以包内 `SHA256SUMS.txt` 为准）：
 
 ```powershell
 (Get-FileHash -Algorithm SHA256 .\dsh-plugin-session-delete-0.3.0.tgz).Hash.ToLower()
 # 输出应与压缩包旁边 SHA256SUMS.txt 里的哈希一致
+```
+
+```bash
+sha256sum -c SHA256SUMS.txt   # Linux/macOS，需与 tgz 位于同一目录
 ```
 
 本机目前是通过 `plugin_manager.install_bundle` 从工作区目录以开发链接（junction）安装的，便于继续修改；发布包是用同一份内容通过 `npm pack --pack-destination dist` 生成的。两个安装方式只需选一个，不要在同一 profile 同时装两份。
